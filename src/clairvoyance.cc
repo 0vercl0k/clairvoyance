@@ -4,6 +4,7 @@
 #include "pagetables.h"
 #include <cmath>
 #include <filesystem>
+#include <string_view>
 #include <vector>
 
 //
@@ -168,7 +169,6 @@ public:
         // Fill the gap with at most 10k entries of black pixels.
         //
 
-        uint64_t N = 0;
         constexpr uint64_t MaxGapEntries = 10'000;
         bool Gap = false;
 
@@ -182,27 +182,35 @@ public:
           LastVa += page::Size;
         }
 
-        for (; LastVa != Entry->Va; LastVa += page::Size) {
-          if constexpr (VerboseDumpGapMappings) {
-            fmt::print("VA:{:#x} (Gap, Dist:{})\n", LastVa, Tape_.size());
-          }
-
-          Tape_.emplace_back(ptables::Protection_t::None);
-
-          //
-          // If we exhausted the number of allowed consecutive entries, we break
-          // out of the loop.
-          //
-
-          if (N++ >= MaxGapEntries) {
-            if constexpr (VerboseDumpMappings) {
-              fmt::print("Huge gap from {:x} to {:x}, skipping\n", LastVa,
-                         Entry->Va);
+        if constexpr (VerboseDumpGapMappings || VerboseDumpMappings) {
+          uint64_t N = 0;
+          for (; LastVa != Entry->Va; LastVa += page::Size) {
+            if constexpr (VerboseDumpGapMappings) {
+              fmt::print("VA:{:#x} (Gap, Dist:{})\n", LastVa, Tape_.size());
             }
 
-            Gap = true;
-            break;
+            Tape_.emplace_back(ptables::Protection_t::None);
+
+            //
+            // If we exhausted the number of allowed consecutive entries, we
+            // break out of the loop.
+            //
+
+            if (N++ >= MaxGapEntries) {
+              if constexpr (VerboseDumpMappings) {
+                fmt::print("Huge gap from {:x} to {:x}, skipping\n", LastVa,
+                           Entry->Va);
+              }
+
+              Gap = true;
+              break;
+            }
           }
+        } else {
+          const uint64_t GapPages = (Entry->Va - LastVa) / page::Size;
+          Gap = GapPages > MaxGapEntries;
+          const uint64_t FillCount = Gap ? (MaxGapEntries + 1) : GapPages;
+          Tape_.insert(Tape_.end(), FillCount, ptables::Protection_t::None);
         }
 
         if (Gap) {
@@ -239,29 +247,32 @@ public:
       // Time to populate the tape.
       //
 
-      for (uint64_t Idx = 0; Idx < NumberPixels; Idx++) {
-        const uint64_t CurrentPa = ptables::AddressFromPfn(Entry->Pa, Idx);
-        const uint64_t CurrentVa = ptables::AddressFromPfn(Entry->Va, Idx);
-        LastVa = CurrentVa;
+      if constexpr (VerboseDumpMappings) {
+        for (uint64_t Idx = 0; Idx < NumberPixels; Idx++) {
+          const uint64_t CurrentPa = ptables::AddressFromPfn(Entry->Pa, Idx);
+          const uint64_t CurrentVa = ptables::AddressFromPfn(Entry->Va, Idx);
+          LastVa = CurrentVa;
 
-        //
-        // Dump the mappings if the user want to.
-        //
+          //
+          // Dump the mappings if the user want to.
+          //
 
-        if (VerboseDumpMappings) {
           fmt::print("VA:{:#x}, PA:{:#x} ({}, {}, PML4E:{:#x}, PDPTE:{:#x}, "
                      "PDE:{:#x}, PTE:{:#x}, Dist:{})\n",
                      CurrentVa, CurrentPa, ToString(Protection),
                      ToString(Entry->Type), Entry->Pml4eAddress,
                      Entry->PdpteAddress, Entry->PdeAddress, Entry->PteAddress,
                      Tape_.size());
+
+          //
+          // Emplace the properties.
+          //
+
+          Tape_.emplace_back(Protection);
         }
-
-        //
-        // Emplace the properties.
-        //
-
-        Tape_.emplace_back(Protection);
+      } else {
+        LastVa = ptables::AddressFromPfn(Entry->Va, NumberPixels - 1);
+        Tape_.insert(Tape_.end(), NumberPixels, Protection);
       }
     }
 
@@ -286,13 +297,35 @@ public:
     fmt::print("Laying it out on an hilbert-curve order {} ({} total pixels)\n",
                Order, Width * Height);
 
+    constexpr char HexDigits[] = "0123456789abcdef";
+    constexpr size_t BufferCapacity = 16384;
+    char Buffer[BufferCapacity];
+
     auto File = fmt::output_file(Filename.string());
     File.print("{} {}\n", Width, Height);
     uint64_t Idx = 0;
     for (const auto &Region : Regions_) {
       File.print("{:#x}\n", Region.Va);
+      size_t Pos = 0;
       for (; Idx != Region.EndIdx; Idx++) {
-        File.print("{:x}\n", Tape_[Idx]);
+        const uint8_t Val = static_cast<uint8_t>(Tape_[Idx]);
+        if (Val < 16) {
+          Buffer[Pos++] = HexDigits[Val];
+          Buffer[Pos++] = '\n';
+          if (Pos == BufferCapacity) {
+            File.print("{}", std::string_view(Buffer, Pos));
+            Pos = 0;
+          }
+        } else {
+          if (Pos > 0) {
+            File.print("{}", std::string_view(Buffer, Pos));
+            Pos = 0;
+          }
+          File.print("{:x}\n", Tape_[Idx]);
+        }
+      }
+      if (Pos > 0) {
+        File.print("{}", std::string_view(Buffer, Pos));
       }
     }
 
